@@ -1,11 +1,23 @@
 import { processCanvasFrame, clearTemporalCache, type ProcessingConfig, type RenderQuality } from './watermark-engine';
+import { TemporalFiller, DEFAULT_LOOKAHEAD } from './temporal-fill';
 
 export interface OfflineExportOptions {
   config: ProcessingConfig;
   quality: RenderQuality;
   /** Called with 0..1 as frames are processed. */
-  onProgress?: (fraction: number, framesDone: number) => void;
+  onProgress?: (fraction: number, framesDone: number, info?: ExportProgressInfo) => void;
   signal?: AbortSignal;
+  /** Override the per-quality look-ahead (frames on each side used for motion-compensated fill). */
+  lookahead?: number;
+}
+
+export interface ExportProgressInfo {
+  /** Fraction (0..1) of the masked pixels in the last frame recovered from other frames. */
+  temporalFraction: number;
+  /** Milliseconds spent on the last frame (flow + fill). */
+  frameMs: number;
+  /** Effective look-ahead in frames. */
+  lookahead: number;
 }
 
 export interface OfflineExportResult {
@@ -16,6 +28,10 @@ export interface OfflineExportResult {
   frames: number;
   videoCodec: string;
   audioCodec: string | null;
+  /** Mean fraction of masked pixels recovered from neighbouring frames (content-aware mode). */
+  temporalFraction: number;
+  /** Effective look-ahead used. */
+  lookahead: number;
 }
 
 /** WebCodecs is required for frame-accurate decode and encode. */
@@ -27,11 +43,21 @@ export function isOfflineExportSupported(): boolean {
   );
 }
 
+/** Look-ahead the export will use for a quality tier (before memory limits). */
+export function exportLookahead(quality: RenderQuality): number {
+  return DEFAULT_LOOKAHEAD[quality];
+}
+
 /**
  * Decodes every frame of the source clip, runs the removal engine on it at the chosen
  * quality, and re-encodes it offline. Unlike MediaRecorder this is not tied to wall-clock
  * playback: no frames are dropped no matter how slow the fill is, and the output keeps the
  * source frame timestamps. Audio is re-encoded and carried across when present.
+ *
+ * Two decoders run over the track: an analysis decoder that stays `lookahead` frames
+ * ahead and only keeps the small fill window of each frame, and a render decoder that
+ * composites the finished fill onto the full frame for encoding. Whole frames are never
+ * buffered, so memory stays flat for 4K and for long clips.
  */
 export async function exportVideoOffline(
   source: Blob,
@@ -118,22 +144,81 @@ export async function exportVideoOffline(
       if (signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
     };
 
-    clearTemporalCache('export');
-    const sink = new mb.VideoSampleSink(videoTrack);
+    const temporalKey = 'export';
+    clearTemporalCache(temporalKey);
+    const filler = new TemporalFiller({
+      width,
+      height,
+      config,
+      quality,
+      lookahead: options.lookahead,
+      temporalKey,
+    });
+    const win = filler.window;
+    const K = filler.lookahead;
+
+    // Analysis decoder: runs ahead and keeps only the fill window of each frame.
+    const cropCanvas = document.createElement('canvas');
+    cropCanvas.width = win.sw;
+    cropCanvas.height = win.sh;
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+    if (!cropCtx) throw new Error('Could not create a 2D canvas context.');
+
+    const analysisSink = new mb.VideoSampleSink(videoTrack);
+    const analysisIter = analysisSink.samples()[Symbol.asyncIterator]();
+    let analysisIndex = 0;
+    let analysisDone = false;
+    const pumpAnalysis = async (upTo: number) => {
+      while (!analysisDone && analysisIndex <= upTo) {
+        const { value, done } = await analysisIter.next();
+        if (done || !value) {
+          analysisDone = true;
+          filler.finish(analysisIndex - 1);
+          break;
+        }
+        try {
+          value.draw(cropCtx, win.sx, win.sy, win.sw, win.sh, 0, 0, win.sw, win.sh);
+        } finally {
+          value.close();
+        }
+        filler.pushFrame(analysisIndex, cropCtx.getImageData(0, 0, win.sw, win.sh).data);
+        analysisIndex++;
+      }
+    };
+
+    const renderSink = new mb.VideoSampleSink(videoTrack);
     let frames = 0;
+    let temporalSum = 0;
     let lastYield = performance.now();
     try {
-      for await (const sample of sink.samples()) {
+      for await (const sample of renderSink.samples()) {
+        let frameMs = 0;
+        let temporalFraction = 0;
         try {
           throwIfAborted();
+          if (config.mode === 'content-aware') await pumpAnalysis(frames + K);
+          throwIfAborted();
           sample.draw(ctx, 0, 0, width, height);
-          processCanvasFrame(ctx, width, height, config, { quality, temporalKey: 'export' });
+          const t0 = performance.now();
+          if (config.mode === 'content-aware') {
+            const stats = filler.process(frames, ctx);
+            temporalFraction = stats.holePixels > 0 ? stats.temporalPixels / stats.holePixels : 0;
+          } else {
+            // A static alpha mask needs only the render decoder.
+            processCanvasFrame(ctx, width, height, config, { quality });
+          }
+          frameMs = performance.now() - t0;
+          temporalSum += temporalFraction;
           await videoSource.add(sample.timestamp, sample.duration);
         } finally {
           sample.close();
         }
         frames++;
-        onProgress?.(duration > 0 ? Math.min(0.98, sample.timestamp / duration) : 0, frames);
+        onProgress?.(duration > 0 ? Math.min(0.98, sample.timestamp / duration) : 0, frames, {
+          temporalFraction,
+          frameMs,
+          lookahead: K,
+        });
 
         // Keep the page responsive: hand control back to the event loop regularly.
         if (performance.now() - lastYield > 60) {
@@ -161,7 +246,14 @@ export async function exportVideoOffline(
       }
       throw err;
     } finally {
-      clearTemporalCache('export');
+      // Drain the analysis decoder so its resources are released.
+      try {
+        await analysisIter.return?.(undefined);
+      } catch {
+        // already finished
+      }
+      filler.dispose();
+      clearTemporalCache(temporalKey);
     }
 
     const buffer = output.target.buffer;
@@ -175,6 +267,8 @@ export async function exportVideoOffline(
       frames,
       videoCodec,
       audioCodec,
+      temporalFraction: frames > 0 ? temporalSum / frames : 0,
+      lookahead: K,
     };
   } finally {
     input.dispose();

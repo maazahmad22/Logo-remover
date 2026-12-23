@@ -1,5 +1,6 @@
 'use client';
 
+import { detectSparkle } from '@/lib/sparkle';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -43,7 +44,7 @@ import {
   type RemovalMode,
   type RenderQuality,
 } from '@/lib/watermark-engine';
-import { exportVideoOffline, isOfflineExportSupported } from '@/lib/video-export';
+import { exportLookahead, exportVideoOffline, isOfflineExportSupported } from '@/lib/video-export';
 
 // ============================================================================
 // MAIN APPLICATION COMPONENT
@@ -60,22 +61,22 @@ const FAQ_ITEMS: FaqItem[] = [
   {
     question: 'Are my videos or images uploaded to any remote server?',
     answer:
-      'No. Every frame is decoded, processed, and re-encoded 100% locally inside your browser using the HTML5 Canvas 2D API and MediaRecorder. Your files never leave your computer.',
+      'No. Every frame is decoded, processed, and re-encoded 100% locally inside your browser using WebCodecs and the HTML5 Canvas 2D API. Your files never leave your computer.',
   },
   {
     question: 'How does the #video watermark remover work?',
     answer:
-      'In Video Mode (#video), every frame of your clip is decoded with WebCodecs, cleaned with Content-Aware Fill (PatchMatch texture synthesis) or Reverse Alpha Unblending at the calibrated watermark coordinates, and re-encoded frame-accurately to MP4 (H.264) or WebM, with the original audio carried across. Browsers without WebCodecs fall back to a real-time recorder.',
+      'In Video Mode (#video), every frame of your clip is decoded with WebCodecs and cleaned at the calibrated watermark coordinates. Content-Aware Fill first estimates the motion of the background around the badge (dense optical flow) and looks up to 24 frames ahead and behind: wherever the camera or scene motion has revealed the pixels hidden under the badge, those real pixels are copied back in; only what is never revealed is synthesised from surrounding texture (PatchMatch), seeded from the previous frame so it stays stable. The result is re-encoded frame-accurately to MP4 (H.264) or WebM with the original audio. Browsers without WebCodecs fall back to a real-time recorder.',
   },
   {
     question: 'What do the Low, Medium and High render qualities change?',
     answer:
-      'They set how hard the fill works. Low matches patches at half resolution and is what the live preview uses while playing. Medium refines at full resolution with match-weighted voting. High is the best the app can do: 7x7 patches, a three-level pyramid, twice the sampling context, more refinement passes, and a higher encoder bitrate. Pause the video to see the selected quality on the current frame.',
+      'They set how hard the fill works and how far it looks through the clip. Low matches patches at half resolution with 4 frames of look-ahead and is what the live preview uses while playing. Medium refines at full resolution with match-weighted voting and 12 frames each way. High is the best the app can do: 7x7 patches, a deeper pyramid, twice the sampling context, 24 frames each way, more refinement passes, and a higher encoder bitrate. Pause the video to see the selected quality on the current frame (the paused preview is single-frame; motion recovery runs during export).',
   },
   {
     question: 'Which removal algorithm should I choose?',
     answer:
-      'Use "Content-Aware Fill" (default) for almost everything: it rebuilds the masked area from real texture sampled around it, like Photoshop\'s Content-Aware Fill. Try "Reverse Alpha Unblending" when the overlay is a faint translucent white badge on a mostly flat background, and "Feather Blur" when you only want a quick, soft smudge.',
+      'Videos with a recognized bottom-right sparkle automatically use Gemini Sparkle. For other marks use Content-Aware Fill: it rebuilds the masked area from real texture sampled around it, like Photoshop\'s Content-Aware Fill. Try "Reverse Alpha Unblending" when the overlay is a faint translucent white badge on a mostly flat background, and "Feather Blur" when you only want a quick, soft smudge.',
   },
   {
     question: 'What video and image formats are supported?',
@@ -94,6 +95,11 @@ const QUALITY_TIERS: ReadonlyArray<[RenderQuality, string, string]> = [
 ];
 
 const ALGORITHMS: ReadonlyArray<{ id: RemovalMode; title: string; desc: string }> = [
+  {
+    id: 'sparkle',
+    title: 'Gemini Sparkle',
+    desc: 'Undo a fixed translucent sparkle while keeping the detail underneath. Fit the box tightly around its four tips.',
+  },
   {
     id: 'content-aware',
     title: 'Content-Aware Fill',
@@ -123,10 +129,15 @@ export default function GeminiWatermarkRemoverPage() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
-  const [config, setConfig] = useState<ProcessingConfig>(() => ({
+  const [imageConfig, setImageConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
+  const [videoConfig, setVideoConfig] = useState<ProcessingConfig>(() => ({
     ...DEFAULT_CONFIG,
     region: { ...DEFAULT_CONFIG.region },
   }));
+  const config = activeTab === 'video' ? videoConfig : imageConfig;
+  const setConfig = activeTab === 'video' ? setVideoConfig : setImageConfig;
+  const scannedUrl = useRef('');
+  const lastScanTime = useRef(-10);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [quality, setQuality] = useState<RenderQuality>('medium');
   const [offlineSupported, setOfflineSupported] = useState<boolean>(false);
@@ -279,6 +290,22 @@ export default function GeminiWatermarkRemoverPage() {
     dragRef.current = null;
   };
 
+  const scanFrame = useCallback((video: HTMLVideoElement, manual = false) => {
+    if (video.readyState < 2 || video.seeking) return;
+    scannedUrl.current = video.src;
+    lastScanTime.current = video.currentTime;
+    const found = detectSparkle(video);
+    if (found) {
+      setVideoConfig({ ...DEFAULT_CONFIG, mode: 'sparkle', preset: 'custom', region: found.region });
+      setShowMaskBox(false);
+      setPreviewOriginal(false);
+      setErrorMessage(null);
+      scannedUrl.current = video.src + '#found';
+    } else if (manual) {
+      setErrorMessage('No clear sparkle found. Pause on a darker frame and scan again, or place the mask manually.');
+    }
+  }, []);
+
   const renderCurrentVideoFrame = useCallback(() => {
     const video = videoRef.current;
     const canvas = videoCanvasRef.current;
@@ -295,6 +322,8 @@ export default function GeminiWatermarkRemoverPage() {
     if (!ctx) return;
 
     ctx.drawImage(video, 0, 0, vw, vh);
+    // Keep retrying on later frames (>1s apart) until a sparkle is found: the first frame is often too dark to match.
+    if (scannedUrl.current !== video.src + '#found' && !video.seeking && Math.abs(video.currentTime - lastScanTime.current) > 1) scanFrame(video);
 
     if (!previewOriginal) {
       processCanvasFrame(ctx, vw, vh, config, {
@@ -306,7 +335,7 @@ export default function GeminiWatermarkRemoverPage() {
     if (video.duration) {
       setVideoProgress((video.currentTime / video.duration) * 100);
     }
-  }, [config, previewOriginal, isPlaying, realtimeExport, quality]);
+  }, [config, previewOriginal, isPlaying, realtimeExport, quality, scanFrame]);
 
   // While playing (or recording in real time) render every animation frame.
   useEffect(() => {
@@ -344,6 +373,9 @@ export default function GeminiWatermarkRemoverPage() {
     const url = URL.createObjectURL(file);
     clearTemporalCache('video');
     videoBlobRef.current = file;
+    setVideoConfig(prev => prev.mode === 'sparkle' ? DEFAULT_CONFIG : prev);
+    lastScanTime.current = -10;
+    setShowMaskBox(true);
     setErrorMessage(null);
     setExportStatus(null);
     setVideoFileName(file.name);
@@ -482,18 +514,26 @@ export default function GeminiWatermarkRemoverPage() {
         config,
         quality,
         signal: controller.signal,
-        onProgress: (fraction, frames) => {
+        onProgress: (fraction, frames, info) => {
           setExportProgress(Math.round(fraction * 100));
-          setExportStatus(`Frame ${frames} · ${quality} quality · frame-accurate encode`);
+          const temporal =
+            info && config.mode === 'content-aware'
+              ? ` · ${Math.round(info.temporalFraction * 100)}% recovered from ±${info.lookahead} frames`
+              : '';
+          setExportStatus(`Frame ${frames} · ${quality} quality${temporal}`);
         },
       });
       setExportedVideoUrl(URL.createObjectURL(result.blob));
       setExportedVideoExt(result.extension);
       setExportProgress(100);
+      const temporalSummary =
+        config.mode === 'content-aware'
+          ? ` On average ${Math.round(result.temporalFraction * 100)}% of the masked area was recovered from neighbouring frames (±${result.lookahead}); the rest was synthesised.`
+          : '';
       setExportStatus(
         `${result.frames} frames encoded as ${result.videoCodec.toUpperCase()}${
           result.audioCodec ? ` + ${result.audioCodec.toUpperCase()} audio` : ' (source had no audio)'
-        } at ${quality} quality.`
+        } at ${quality} quality.${temporalSummary}`
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -710,7 +750,7 @@ export default function GeminiWatermarkRemoverPage() {
   const maskOverlay = (dims: { width: number; height: number }) =>
     showMaskBox ? (
       <>
-        {(config.haloPx ?? 0) > 0 && (
+        {config.mode !== 'sparkle' && (config.haloPx ?? 0) > 0 && (
           <div
             style={haloBoxStyle(dims)}
             className="pointer-events-none absolute border border-dashed border-amber-300/70 rounded"
@@ -719,13 +759,13 @@ export default function GeminiWatermarkRemoverPage() {
         <div
           role="slider"
           aria-label="Watermark mask. Drag to move; drag the corner handle to resize."
-          aria-valuetext={`x ${config.region.xPct}%, y ${config.region.yPct}%, ${config.region.widthPct}% by ${config.region.heightPct}%`}
+          aria-valuetext={`x ${+config.region.xPct.toFixed(3)}%, y ${+config.region.yPct.toFixed(3)}%, ${+config.region.widthPct.toFixed(3)}% by ${+config.region.heightPct.toFixed(3)}%`}
           tabIndex={0}
           style={{
-            left: `${config.region.xPct}%`,
-            top: `${config.region.yPct}%`,
-            width: `${config.region.widthPct}%`,
-            height: `${config.region.heightPct}%`,
+            left: `${+config.region.xPct.toFixed(3)}%`,
+            top: `${+config.region.yPct.toFixed(3)}%`,
+            width: `${+config.region.widthPct.toFixed(3)}%`,
+            height: `${+config.region.heightPct.toFixed(3)}%`,
           }}
           className="absolute border-2 border-cyan-400 bg-cyan-400/10 rounded shadow-[0_0_15px_rgba(34,211,238,0.35)] cursor-move touch-none select-none"
           onPointerDown={onMaskPointerDown('move')}
@@ -1138,7 +1178,7 @@ export default function GeminiWatermarkRemoverPage() {
                       />
                       <div className="flex justify-between gap-2 text-[11px] font-mono text-slate-400 mt-0.5">
                         <span className="truncate">
-                          {isPlaying ? 'Playing · Low preview' : `Paused · ${quality} preview`}
+                          {config.mode === 'sparkle' ? 'Gemini Sparkle' : isPlaying ? 'Playing · Low preview' : `Paused · ${quality} preview`}
                         </span>
                         <span>{Math.round(videoProgress)}%</span>
                       </div>
@@ -1279,11 +1319,12 @@ export default function GeminiWatermarkRemoverPage() {
                   Drag the cyan box on the preview to move it, or drag its corner handle to resize. Presets are calibrated for Gemini&apos;s badge.
                 </p>
                 <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                  {slider('X offset', config.region.xPct, `${config.region.xPct}%`, 0, 97, 0.5, (v) => updateRegionField('xPct', v))}
-                  {slider('Y offset', config.region.yPct, `${config.region.yPct}%`, 0, 97, 0.5, (v) => updateRegionField('yPct', v))}
-                  {slider('Width', config.region.widthPct, `${config.region.widthPct}%`, 1, 60, 0.5, (v) => updateRegionField('widthPct', v))}
-                  {slider('Height', config.region.heightPct, `${config.region.heightPct}%`, 1, 60, 0.5, (v) => updateRegionField('heightPct', v))}
+                  {slider('X offset', config.region.xPct, `${+config.region.xPct.toFixed(3)}%`, 0, 97, 0.5, (v) => updateRegionField('xPct', v))}
+                  {slider('Y offset', config.region.yPct, `${+config.region.yPct.toFixed(3)}%`, 0, 97, 0.5, (v) => updateRegionField('yPct', v))}
+                  {slider('Width', config.region.widthPct, `${+config.region.widthPct.toFixed(3)}%`, 1, 60, 0.5, (v) => updateRegionField('widthPct', v))}
+                  {slider('Height', config.region.heightPct, `${+config.region.heightPct.toFixed(3)}%`, 1, 60, 0.5, (v) => updateRegionField('heightPct', v))}
                 </div>
+                {config.mode !== 'sparkle' && <>
                 {slider(
                   'Glow margin (fills past the box)',
                   config.haloPx ?? 0,
@@ -1296,7 +1337,7 @@ export default function GeminiWatermarkRemoverPage() {
                 )}
                 <p className="text-[11px] text-slate-500 leading-relaxed">
                   The dashed amber outline is the area replaced outright. Raise the margin if a faint halo or lighter box remains.
-                </p>
+                </p></>}
               </>
             )}
 
@@ -1306,6 +1347,12 @@ export default function GeminiWatermarkRemoverPage() {
               Wand2,
               <>
                 <div className="space-y-2">
+                  {activeTab === 'video' && videoUrl && (
+                    <button type="button" disabled={isExportingVideo} className="text-xs font-semibold text-cyan-300 hover:text-white"
+                      onClick={() => videoRef.current && scanFrame(videoRef.current, true)}>
+                      Scan this frame for a sparkle
+                    </button>
+                  )}
                   {ALGORITHMS.map((alg) => (
                     <button
                       key={alg.id}
@@ -1347,6 +1394,9 @@ export default function GeminiWatermarkRemoverPage() {
                       </button>
                     ))}
                   </div>
+                  {config.mode === 'sparkle' ? (
+                    <p className="text-xs text-cyan-200">Sparkle repair stays aligned across frames. High increases export bitrate. Use Mask to check the position.</p>
+                  ) : <>
                   <p className="text-[10px] font-mono text-slate-500 leading-relaxed">
                     {getFillProfileSummary(quality)}
                     {quality !== 'low' && ' · grain matching'}
@@ -1360,10 +1410,10 @@ export default function GeminiWatermarkRemoverPage() {
                     <p className="text-[11px] text-slate-500">
                       Playback previews at Low; pause to inspect the selected quality. Export always renders every frame at the selected quality.
                     </p>
-                  )}
+                  )}</>}
                 </div>
 
-                {slider(
+                {config.mode !== 'sparkle' && slider(
                   'Edge feather (band outside the box)',
                   config.featherPx,
                   `${config.featherPx}px`,
@@ -1379,7 +1429,7 @@ export default function GeminiWatermarkRemoverPage() {
                     Math.round(config.intensity * 100),
                     `${Math.round(config.intensity * 100)}%`,
                     20,
-                    100,
+                    config.mode === 'sparkle' ? 220 : 100,
                     1,
                     (v) => setConfig((prev) => ({ ...prev, intensity: v / 100 })),
                     'accent-cyan-400'
@@ -1400,7 +1450,7 @@ export default function GeminiWatermarkRemoverPage() {
                   <>
                     <p className="text-[11px] text-slate-500 leading-relaxed">
                       {offlineSupported
-                        ? 'Every frame is decoded and re-encoded offline with WebCodecs: no dropped frames, audio preserved, MP4 when available.'
+                        ? config.mode === 'sparkle' ? 'The same sparkle correction is applied to every frame. Check the preview before exporting.' : `Every frame is decoded and re-encoded offline with WebCodecs: no dropped frames, audio preserved, MP4 when available. Content-Aware Fill tracks the background motion and recovers hidden pixels from up to ${exportLookahead(quality)} frames each way.`
                         : 'WebCodecs is not available in this browser, so export records the live preview in real time.'}
                     </p>
                     <div className="flex items-center gap-2">
@@ -1502,7 +1552,7 @@ export default function GeminiWatermarkRemoverPage() {
               {
                 icon: Layers,
                 title: 'Content-Aware Fill',
-                desc: 'Multi-scale PatchMatch rebuilds the badge area from real texture around it, grain included.',
+                desc: 'Optical flow recovers the pixels hidden under the badge from neighbouring frames; multi-scale PatchMatch synthesises the rest from real texture, grain included.',
               },
               {
                 icon: Cpu,
